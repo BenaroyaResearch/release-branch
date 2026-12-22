@@ -1,6 +1,6 @@
 {
 	"name": "@benaroyaresearch/release-branch",
-	"version": "3.0.0",
+	"version": "3.1.0",
 	"description": "Release a BRI app by tagging a commit main already built and staged, with `pnpm release patch`.",
 	"type": "module",
 	"bin": {
