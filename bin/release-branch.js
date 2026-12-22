@@ -9,13 +9,14 @@
 //     (`pnpm release patch`)
 //     Take origin/main's head, or --target, which must be on main. Name it
 //     after the highest vX.Y.Z tag on origin, bumped. Wait for every workflow
-//     its push to main started, stg's retag and rollout check included, and
-//     refuse if one did not pass. Then ask before publishing the GitHub
-//     release, because publishing starts the prod workflow, which promotes the
-//     image built for that commit and deploys it to production. --dry-run
-//     stops before the question; --yes skips it, for a caller that has already
-//     confirmed, such as an agent. Nothing is written before the release is
-//     created, so stopping at any point before that is safe.
+//     its push to main started, stg's retag and rollout check included but
+//     not its warm-cache job, and refuse if one did not pass. Then ask before
+//     publishing the GitHub release, because publishing starts the prod
+//     workflow, which promotes the image built for that commit and deploys it
+//     to production. --dry-run stops before the question; --yes skips it, for a
+//     caller that has already confirmed, such as an agent. Nothing is written
+//     before the release is created, so stopping at any point before that is
+//     safe.
 //
 //   release-branch check   (from the "preversion" hook)
 //     Stop `pnpm version` before it writes anything, and say to run `release`
@@ -127,19 +128,50 @@ const pushRuns = sha => JSON.parse(run('gh', [
 	'--branch', BASE,
 	'--event', 'push',
 	'--limit', '100',
-	'--json', 'workflowName,status,conclusion,url',
+	'--json', 'databaseId,workflowName,status,conclusion,url',
 ]) || '[]');
+
+const runJobs = id => JSON.parse(run('gh', ['run', 'view', String(id), '--json', 'jobs'])).jobs;
+
+// "ci / promote / retag" is the retag job, whatever the caller named its own.
+const jobName = job => job.name.split(' / ').at(-1);
+const isDone = job => job.status === 'completed';
+
+// build-once's warm-cache job only fills the Docker layer cache for later pull
+// requests, so a run that has nothing else left to do counts as completed. Any
+// other run is returned as it is.
+//
+// GitHub lists a job once the jobs it needs have finished, so warm-cache can be
+// the only unfinished job listed while the rollout check is still to come.
+// Hence the last two conditions: the retag has passed, and so has the rollout
+// check, or `deploy` is listed as one skipped job, which is how a caller that
+// does not verify its rollout shows. A warm-cache job in any other pipeline
+// never meets them, and is waited for.
+function withoutWarmCache(r) {
+	if (r.status === 'completed') return r;
+	const jobs = runJobs(r.databaseId);
+	if (!jobs.some(job => jobName(job) === 'warm-cache' && !isDone(job))) return r;
+
+	const others = jobs.filter(job => jobName(job) !== 'warm-cache');
+	const failed = others.find(job => isDone(job) && !PASSED.has(job.conclusion));
+	if (failed) return { ...r, status: 'completed', conclusion: failed.conclusion, failedJob: failed.name };
+
+	const retagged = others.some(job => jobName(job) === 'retag' && job.conclusion === 'success');
+	const verified = others.some(job => jobName(job) === 'verify rollout' || (jobName(job) === 'deploy' && job.conclusion === 'skipped'));
+	if (!others.every(isDone) || !retagged || !verified) return r;
+	return { ...r, status: 'completed', conclusion: 'success', warmingCache: true };
+}
 
 async function waitForRuns(sha) {
 	let announced = false;
 	let emptyPolls = 0;
 	for (;;) {
-		const runs = pushRuns(sha);
+		const runs = pushRuns(sha).map(withoutWarmCache);
 		const pending = runs.filter(r => r.status !== 'completed');
 		if (runs.length && !pending.length) {
 			const failed = runs.filter(r => !PASSED.has(r.conclusion));
 			if (failed.length) {
-				fail(`Not releasing ${short(sha)}: ${failed.map(r => `${r.workflowName} ended ${r.conclusion} (${r.url})`).join('; ')}. Re-run it, or fix ${BASE} and release a later commit.`);
+				fail(`Not releasing ${short(sha)}: ${failed.map(r => `${r.workflowName} ended ${r.conclusion}${r.failedJob ? ` in ${r.failedJob}` : ''} (${r.url})`).join('; ')}. Re-run it, or fix ${BASE} and release a later commit.`);
 			}
 			return runs;
 		}
@@ -246,7 +278,7 @@ async function release(args) {
 	if (latestSha && succeeds('git', ['merge-base', '--is-ancestor', latestSha, sha])) {
 		console.log(`  since     ${latest}:\n${changesSince(latestSha, sha)}`);
 	}
-	console.log(`  passed    ${runs.map(r => r.workflowName).join(', ')}, on its push to ${BASE}`);
+	console.log(`  passed    ${runs.map(r => (r.warmingCache ? `${r.workflowName} (warm-cache still running)` : r.workflowName)).join(', ')}, on its push to ${BASE}`);
 	if (latestSha && !succeeds('git', ['merge-base', '--is-ancestor', latestSha, sha])) {
 		console.log(`\n⚠️  ${short(sha)} does not contain ${latest} (${short(latestSha)}): releasing it takes production back to older code.`);
 	}

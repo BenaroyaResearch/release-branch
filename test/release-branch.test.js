@@ -4,7 +4,7 @@
 // The interactive confirmation is not exercised: with no terminal and no
 // --yes, `release` must never publish, and that is what these tests check.
 
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -22,6 +22,7 @@ case "$1 $2" in
       *"--event push"*) cat "$GH_STATE/runs.json" ;;
       *) echo "https://example.test/runs/prod" ;;
     esac ;;
+  "run view") cat "$GH_STATE/jobs-$3.json" ;;
   "release create")
     tag="$3"
     target=""
@@ -77,16 +78,30 @@ function fixture() {
 	const setRuns = runs => writeFileSync(join(state, 'runs.json'), JSON.stringify(runs));
 	const passed = (workflowName, n) => ({ workflowName, status: 'completed', conclusion: 'success', url: `https://example.test/runs/${n}` });
 	setRuns([passed('stg', 1), passed('CodeQL', 2)]);
+	// stg still running, with these jobs listed as name: conclusion, '' for one
+	// that has not finished.
+	const setRunningStg = jobs => {
+		setRuns([passed('CodeQL', 2), { databaseId: 1, workflowName: 'stg', status: 'in_progress', conclusion: '', url: 'https://example.test/runs/1' }]);
+		writeFileSync(join(state, 'jobs-1.json'), JSON.stringify({
+			jobs: Object.entries(jobs).map(([name, conclusion]) => ({ name, status: conclusion ? 'completed' : 'in_progress', conclusion })),
+		}));
+	};
 
 	const env = { GH_STATE: state, GH_ORIGIN: origin, PATH: `${bin}:${process.env.PATH}` };
-	const runWith = (options, ...args) => spawnSync('node', [SCRIPT, ...args], {
-		cwd: work,
-		encoding: 'utf8',
-		stdio: ['ignore', 'pipe', 'pipe'],
-		env: { ...process.env, ...env },
-		...options,
+	const options = { cwd: work, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, ...env } };
+	const run = (...args) => spawnSync('node', [SCRIPT, ...args], { ...options, encoding: 'utf8' });
+	// Stops the script once it says it is waiting; its status is then null.
+	const runUntilWaiting = (...args) => new Promise(resolve => {
+		const child = spawn('node', [SCRIPT, ...args], options);
+		let stdout = '';
+		let stderr = '';
+		child.stdout.on('data', chunk => {
+			stdout += chunk;
+			if (stdout.includes('Waiting for')) child.kill();
+		});
+		child.stderr.on('data', chunk => { stderr += chunk; });
+		child.on('close', status => resolve({ status, stdout, stderr }));
 	});
-	const run = (...args) => runWith({}, ...args);
 	const calls = () => (existsSync(join(state, 'calls')) ? readFileSync(join(state, 'calls'), 'utf8') : '');
 	const originTag = name => spawnSync('git', ['rev-parse', '--verify', '--quiet', `refs/tags/${name}^{commit}`], { cwd: origin, encoding: 'utf8' }).stdout.trim();
 	const manifestVersion = () => JSON.parse(readFileSync(manifest, 'utf8')).version;
@@ -99,7 +114,7 @@ function fixture() {
 	// What `pnpm version` does before its version hook: write the new version.
 	const pnpmWrites = version => writeFileSync(manifest, readFileSync(manifest, 'utf8').replace(/"version": "[^"]*"/, `"version": "${version}"`));
 
-	return { git, commit, pushMain, setRuns, passed, run, runWith, calls, originTag, manifestVersion, wire, pnpmWrites, featureA, featureB, head, work };
+	return { git, commit, pushMain, setRuns, passed, setRunningStg, run, runUntilWaiting, calls, originTag, manifestVersion, wire, pnpmWrites, featureA, featureB, head, work };
 }
 
 test('a dry run names the next patch release of origin/main and publishes nothing', () => {
@@ -189,12 +204,63 @@ test('refuses when a workflow on that push did not pass', () => {
 	assert.doesNotMatch(f.calls(), /release create/);
 });
 
-test('waits while a workflow on that push is still running', () => {
+// build-once's jobs on a push to main, in the order GitHub lists them: each
+// appears once the jobs it needs have finished.
+const RETAGGED = { 'ci / resolve': 'success', 'ci / promote / retag': 'success', 'ci / build': 'skipped' };
+const DETECTED = { 'ci / deploy / fluxcd / wait for fluxcdbot': 'success', 'ci / deploy / cluster / detect workloads': 'success' };
+const VERIFIED = { ...DETECTED, 'ci / deploy / cluster / verify rollout': 'success' };
+const WARMING = { 'ci / warm-cache': '' };
+
+const assertWaits = async (jobs, why) => {
 	const f = fixture();
-	f.setRuns([{ workflowName: 'stg', status: 'in_progress', conclusion: '', url: 'https://example.test/runs/1' }]);
-	const r = f.runWith({ timeout: 3000 }, 'release', 'patch', '--yes');
-	assert.equal(r.status, null, 'still waiting when the timeout stopped it');
-	assert.match(r.stdout, /Waiting for stg on \w{7}/);
+	f.setRunningStg(jobs);
+	const r = await f.runUntilWaiting('release', 'patch', '--yes');
+	assert.equal(r.status, null, `${why}: ${r.stderr}`);
+	assert.match(r.stdout, /Waiting for stg on \w{7}/, why);
+	assert.doesNotMatch(f.calls(), /release create/, why);
+};
+
+test('waits while a workflow on that push is still running', async () => {
+	await assertWaits({ ...RETAGGED, ...DETECTED, 'ci / deploy / cluster / verify rollout': '' }, 'rollout check running');
+	await assertWaits({ ...RETAGGED, ...VERIFIED }, 'every job listed has passed, and there is no warm-cache');
+});
+
+test('does not wait for warm-cache once the retag and the rollout check have passed', () => {
+	const f = fixture();
+	f.setRunningStg({ ...RETAGGED, ...WARMING, ...VERIFIED });
+	const r = f.run('release', 'patch', '--yes');
+	assert.equal(r.status, 0, r.stderr);
+	assert.match(r.stdout, /passed {4}CodeQL, stg \(warm-cache still running\), on its push to main/);
+	assert.doesNotMatch(r.stdout, /Waiting for/);
+	assert.equal(f.originTag('v1.13.1'), f.head);
+});
+
+test('does not wait for warm-cache when the pipeline skipped its rollout check', () => {
+	[{ 'ci / deploy': 'skipped' }, { ...DETECTED, 'ci / deploy / cluster / verify rollout': 'skipped' }].forEach(deploy => {
+		const f = fixture();
+		f.setRunningStg({ ...RETAGGED, ...WARMING, ...deploy });
+		const r = f.run('release', 'patch', '--dry-run');
+		assert.equal(r.status, 0, r.stderr);
+		assert.match(r.stdout, /stg \(warm-cache still running\)/);
+	});
+});
+
+test('waits while warm-cache is the only unfinished job but later jobs are still to come', async () => {
+	await Promise.all([
+		assertWaits({ ...RETAGGED, ...WARMING }, 'no deploy job yet'),
+		assertWaits({ ...RETAGGED, ...WARMING, 'ci / deploy / fluxcd / wait for fluxcdbot': 'success' }, 'Flux committed, workloads not looked up'),
+		assertWaits({ ...RETAGGED, ...WARMING, ...DETECTED }, 'workloads found, rollout not checked'),
+		assertWaits({ ...RETAGGED, ...WARMING, ...DETECTED, 'ci / deploy / cluster / verify rollout': '' }, 'rollout check running'),
+		assertWaits({ 'ci / resolve': 'success', ...WARMING, ...VERIFIED }, 'no retag'),
+	]);
+});
+
+test('refuses when another job failed while warm-cache is still running', () => {
+	const f = fixture();
+	f.setRunningStg({ ...RETAGGED, ...WARMING, ...DETECTED, 'ci / deploy / cluster / verify rollout': 'failure' });
+	const r = f.run('release', 'patch', '--yes');
+	assert.equal(r.status, 1);
+	assert.match(r.stderr, /Not releasing \w+: stg ended failure in ci \/ deploy \/ cluster \/ verify rollout \(https:\/\/example\.test\/runs\/1\)/);
 	assert.doesNotMatch(f.calls(), /release create/);
 });
 

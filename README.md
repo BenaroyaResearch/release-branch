@@ -36,7 +36,9 @@ checkout on any branch will do. It:
   30 seconds, and refuses if one did not pass. On a build-once app that is
   `stg`, whose retag made the `sha-<commit>` image the prod workflow promotes
   and whose rollout check verified it in staging. Pull request, scheduled and
-  Dependabot runs do not count;
+  Dependabot runs do not count, and neither does `stg`'s `warm-cache` job,
+  which only fills the Docker cache for later pull requests: once the retag and
+  the rollout check have passed, a release does not wait for it;
 - lists the commits on `main` since the latest release, then **asks before
   publishing**, because from there on it is a production deploy;
 - creates the GitHub release with generated notes (`gh release create vX.Y.Z
